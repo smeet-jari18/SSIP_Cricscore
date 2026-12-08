@@ -1,0 +1,666 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isTeamAdmin(teamId) {
+      return isAuthenticated() &&
+        get(/databases/$(database)/documents/teams/$(teamId)).data.admin_uid == request.auth.uid;
+    }
+
+    // Users collection
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+
+      function isValidPlayerCodeUpdate() {
+        return !('player_code' in request.resource.data) ||
+          (('player_code' in resource.data && resource.data.player_code != null && resource.data.player_code != '')
+            ? request.resource.data.player_code == resource.data.player_code
+            : (request.resource.data.player_code == null ||
+               request.resource.data.player_code == '' ||
+               (request.resource.data.player_code.matches('^CS-[2-9A-HJ-NP-Z]{6}$') &&
+                getAfter(/databases/$(database)/documents/player_codes/$(request.resource.data.player_code)).data.uid == userId))
+          );
+      }
+
+      allow create: if isOwner(userId) &&
+        !('phone' in request.resource.data) &&
+        !('phone_number' in request.resource.data) && (
+        !('player_code' in request.resource.data) ||
+        request.resource.data.player_code == null ||
+        request.resource.data.player_code == '' ||
+        (request.resource.data.player_code.matches('^CS-[2-9A-HJ-NP-Z]{6}$') &&
+         getAfter(/databases/$(database)/documents/player_codes/$(request.resource.data.player_code)).data.uid == userId)
+      );
+      allow update: if isOwner(userId) &&
+        !('phone' in request.resource.data) &&
+        !('phone_number' in request.resource.data) &&
+        isValidPlayerCodeUpdate();
+      allow delete: if isOwner(userId);
+
+      // Private contact info (e.g. phone)
+      match /private/contact {
+        allow read, write: if isOwner(userId);
+      }
+
+      // Notifications
+      match /notifications/{notificationId} {
+        allow read, update, delete: if isOwner(userId);
+        allow create: if isAuthenticated();
+      }
+
+      // Following & Followers
+      match /following/{targetUserId} {
+        allow read: if isAuthenticated();
+        allow write: if isOwner(userId);
+      }
+
+      match /followers/{followerUserId} {
+        allow read: if isAuthenticated();
+        allow write: if isOwner(followerUserId);
+      }
+
+      // Followed matches
+      match /followed_matches/{matchId} {
+        allow read, write: if isOwner(userId);
+      }
+    }
+
+    // Player Codes lookup (immutable, 1-to-1 mapping code -> uid)
+    match /player_codes/{code} {
+      // Signed-in users can get by exact code, cannot list
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      function userHasNoStoredCode(uid) {
+        return !exists(/databases/$(database)/documents/users/$(uid)) ||
+          !('player_code' in get(/databases/$(database)/documents/users/$(uid)).data) ||
+          get(/databases/$(database)/documents/users/$(uid)).data.player_code == null ||
+          get(/databases/$(database)/documents/users/$(uid)).data.player_code == '';
+      }
+
+      // Create only when:
+      // 1. uid == request.auth.uid
+      // 2. code format is CS- + 6 safe chars
+      // 3. code equals the one being set on user's doc in the transaction (getAfter)
+      // 4. user does not already have a code (get on stored doc)
+      allow create: if isAuthenticated()
+                    && code.matches('^CS-[2-9A-HJ-NP-Z]{6}$')
+                    && request.resource.data.uid == request.auth.uid
+                    && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.player_code == code
+                    && userHasNoStoredCode(request.auth.uid);
+
+      // Update is denied; delete is allowed for the code owner
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.uid == request.auth.uid;
+    }
+
+    // Team Invites collection
+    match /team_invites/{code} {
+      // Signed-in users can get by exact code, cannot list
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      // Validate code format: exactly 6 safe characters (no 0, O, 1, I)
+      function isValidInviteCode(c) {
+        return c.matches('^[2-9A-HJ-NP-Z]{6}$');
+      }
+
+      // Creator creates team_invites/{code} in SAME batch as team via getAfter.
+      allow create: if isAuthenticated()
+                    && isValidInviteCode(code)
+                    && request.resource.data.created_by == request.auth.uid
+                    && getAfter(/databases/$(database)/documents/teams/$(request.resource.data.team_id)).data.admin_uid == request.auth.uid;
+
+      // Updates and deletes only by team admin using get().
+      allow update, delete: if isAuthenticated()
+                            && get(/databases/$(database)/documents/teams/$(resource.data.team_id)).data.admin_uid == request.auth.uid;
+    }
+
+    // Helper function for quick team participants
+    function isTeamParticipant(teamData, teamId) {
+      return isAuthenticated() && (
+        teamData.admin_uid == request.auth.uid ||
+        teamData.captain_uid == request.auth.uid ||
+        exists(/databases/$(database)/documents/teams/$(teamId)/players/$(request.auth.uid))
+      );
+    }
+
+    // Collection group query for players across teams (used by Profile and My Teams)
+    match /{path=**}/players/{playerId} {
+      allow read: if isAuthenticated() && (
+        playerId == request.auth.uid ||
+        ('uid' in resource.data && resource.data.uid == request.auth.uid) ||
+        ('user_id' in resource.data && resource.data.user_id == request.auth.uid)
+      );
+    }
+
+    // Collection group query for player_stats across matches (used for Career Stats and Leaderboards)
+    match /{path=**}/player_stats/{statId} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated() && (
+        resource == null ||
+        ('scorer_uid' in resource.data && resource.data.scorer_uid == request.auth.uid) ||
+        ('owner_uid' in resource.data && resource.data.owner_uid == request.auth.uid)
+      );
+    }
+
+    // Teams collection
+    match /teams/{teamId} {
+      // Normal teams read by all authenticated; quick teams restricted to creator + participants
+      allow read: if isAuthenticated() && (
+        !('is_quick' in resource.data) ||
+        resource.data.is_quick != true ||
+        isTeamParticipant(resource.data, teamId)
+      );
+      allow create: if isAuthenticated()
+                    && request.resource.data.admin_uid == request.auth.uid;
+      allow update, delete: if isAuthenticated()
+                    && resource.data.admin_uid == request.auth.uid;
+
+      // Team players
+      match /players/{playerId} {
+        allow read: if isAuthenticated() && (
+          !('is_quick' in get(/databases/$(database)/documents/teams/$(teamId)).data) ||
+          get(/databases/$(database)/documents/teams/$(teamId)).data.is_quick != true ||
+          isTeamParticipant(get(/databases/$(database)/documents/teams/$(teamId)).data, teamId)
+        );
+        // Creator adds themselves in the same batch as the team doc, or admin adds player
+        allow create: if isAuthenticated() &&
+          getAfter(/databases/$(database)/documents/teams/$(teamId)).data.admin_uid == request.auth.uid;
+        allow update: if isAuthenticated() &&
+          get(/databases/$(database)/documents/teams/$(teamId)).data.admin_uid == request.auth.uid;
+        allow delete: if isAuthenticated() && (
+          get(/databases/$(database)/documents/teams/$(teamId)).data.admin_uid == request.auth.uid ||
+          ('user_id' in resource.data && resource.data.user_id == request.auth.uid) ||
+          playerId == request.auth.uid
+        );
+      }
+
+      // Join requests
+      match /join_requests/{requestId} {
+        // Admin can read all; requester can read their own
+        allow read: if isTeamAdmin(teamId) || (isAuthenticated() && resource.data.user_id == request.auth.uid);
+        // Only the user themselves can create a request (requestId == uid, user_id == uid)
+        // Must specify valid source (invite_link | qr | code | browse), reject duplicates, reject players already on roster
+        allow create: if isAuthenticated()
+                      && request.resource.data.user_id == request.auth.uid
+                      && requestId == request.auth.uid
+                      && (!('source' in request.resource.data) || request.resource.data.source in ['invite_link', 'qr', 'code', 'browse'])
+                      && !exists(/databases/$(database)/documents/teams/$(teamId)/players/$(request.auth.uid));
+        // Only team admin can accept or reject
+        allow update: if isTeamAdmin(teamId);
+        // Admin can delete any; user can cancel (delete) their own
+        allow delete: if isTeamAdmin(teamId) || (isAuthenticated() && resource.data.user_id == request.auth.uid);
+      }
+    }
+
+    // Helper functions for Phase 3
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    // ----- GROUND APPLICATIONS (OWNER ONBOARDING) -----
+    match /ground_applications/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if signedIn() && request.auth.uid == uid &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.terms_accepted == true;
+      allow update: if signedIn() && (
+        (request.auth.uid == uid && request.resource.data.status == 'pending') ||
+        isAdmin()
+      );
+      allow delete: if isAdmin() || (signedIn() && request.auth.uid == uid);
+    }
+
+    // ----- GROUNDS -----
+    match /grounds/{groundId} {
+      allow read: if (resource.data.is_active == true &&
+         (resource.data.verified == true || resource.data.verification_level in ['new', 'verified'])) ||
+        (signedIn() && (resource.data.owner_uid == request.auth.uid || isAdmin()));
+
+      allow create: if signedIn() && (
+        isAdmin() ||
+        (request.auth.uid == groundId &&
+         request.resource.data.owner_uid == request.auth.uid &&
+         request.resource.data.verification_level == 'new')
+      );
+
+      allow update: if signedIn() && (
+        isAdmin() ||
+        (resource.data.owner_uid == request.auth.uid &&
+         request.resource.data.verification_level == resource.data.verification_level &&
+         request.resource.data.verified == resource.data.verified &&
+         request.resource.data.total_completed_bookings == resource.data.total_completed_bookings &&
+         request.resource.data.report_count == resource.data.report_count) ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['report_count']) &&
+         request.resource.data.report_count == resource.data.report_count + 1) ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['total_completed_bookings']) &&
+         request.resource.data.total_completed_bookings == resource.data.total_completed_bookings + 1)
+      );
+
+      allow delete: if isAdmin();
+
+      // Minimal Public Slot Lock (prevents double booking)
+      match /booked_slots/{slotKey} {
+        allow read: if signedIn();
+        allow create: if signedIn() &&
+          slotKey.matches('^[0-9]{8}_[0-9]{4}$') &&
+          request.resource.data.user_id == request.auth.uid &&
+          request.resource.data.status == 'booked' &&
+          getAfter(/databases/$(database)/documents/bookings/$(groundId + '_' + slotKey)).data.user_id == request.auth.uid;
+        allow update: if false;
+        allow delete: if signedIn() && (
+          isAdmin() ||
+          getAfter(/databases/$(database)/documents/bookings/$(groundId + '_' + slotKey)).data.status in ['cancelled', 'rejected'] ||
+          get(/databases/$(database)/documents/grounds/$(groundId)).data.owner_uid == request.auth.uid
+        );
+      }
+
+      // Ground Reviews (1 per user)
+      match /reviews/{uid} {
+        allow read: if signedIn();
+        allow create: if signedIn() && request.auth.uid == uid &&
+          request.resource.data.rating >= 1 && request.resource.data.rating <= 5;
+        allow update, delete: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      }
+
+      // Ground Reports (anti-fraud)
+      match /reports/{uid} {
+        allow read: if isAdmin();
+        allow create: if signedIn() && request.auth.uid == uid;
+        allow update, delete: if isAdmin();
+      }
+
+      // Legacy subcollection support
+      match /slots/{dateIso} {
+        allow read: if signedIn();
+        allow write: if signedIn() &&
+          get(/databases/$(database)/documents/grounds/$(groundId)).data.owner_uid == request.auth.uid;
+      }
+
+      match /blocked_rules/{ruleId} {
+        allow read, write: if signedIn() &&
+          get(/databases/$(database)/documents/grounds/$(groundId)).data.owner_uid == request.auth.uid;
+      }
+    }
+
+    // ----- BOOKINGS -----
+    match /bookings/{bookingId} {
+      allow read: if signedIn() && (
+        resource.data.user_id == request.auth.uid ||
+        resource.data.owner_uid == request.auth.uid ||
+        ('organizer_uid' in resource.data && resource.data.organizer_uid == request.auth.uid) ||
+        ('counterparty_uid' in resource.data && resource.data.counterparty_uid == request.auth.uid) ||
+        isAdmin()
+      );
+
+      allow create: if signedIn() && (
+        (request.resource.data.user_id == request.auth.uid &&
+         request.resource.data.status in ['pending', 'confirmed'] &&
+         bookingId.matches('^' + request.resource.data.ground_id + '_[0-9]{8}_[0-9]{4}$') &&
+         getAfter(/databases/$(database)/documents/grounds/$(request.resource.data.ground_id)/booked_slots/$(bookingId[request.resource.data.ground_id.size() + 1:])).data.user_id == request.auth.uid) ||
+        (request.resource.data.organizer_uid == request.auth.uid &&
+         request.resource.data.status in ['held', 'pending_payment'] &&
+         request.resource.data.kind in ['ground', 'umpire'])
+      );
+
+      allow update: if signedIn() && (
+        isAdmin() ||
+        (resource.data.user_id == request.auth.uid && request.resource.data.status == 'cancelled') ||
+        (resource.data.owner_uid == request.auth.uid &&
+         request.resource.data.status in ['confirmed', 'rejected', 'completed', 'no_show']) ||
+        ('organizer_uid' in resource.data && resource.data.organizer_uid == request.auth.uid) ||
+        ('counterparty_uid' in resource.data && resource.data.counterparty_uid == request.auth.uid)
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // ----- ADMIN AUDIT TRAIL -----
+    match /admin_audit/{auditId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // ----- ADMINS REGISTRY -----
+    match /admins/{adminId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    // ----- REVIEWS (TOP LEVEL) -----
+    match /ground_reviews/{reviewId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.reviewer_uid == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    match /umpire_reviews/{reviewId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.reviewer_uid == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    // ----- UMPIRES -----
+    match /umpires/{uid} {
+      allow read: if resource == null
+        ? (signedIn() && request.auth.uid == uid)
+        : signedIn() && (
+              (resource.data.status == 'active' &&
+               resource.data.verified == true) ||
+              resource.data.user_uid == request.auth.uid ||
+              isAdmin()
+            );
+
+      allow create: if signedIn() && request.resource.data.user_uid == request.auth.uid;
+      allow update: if signedIn() && (resource.data.user_uid == request.auth.uid || isAdmin());
+      allow delete: if isAdmin();
+
+      match /availability/{dateIso} {
+        allow read: if signedIn();
+        allow write: if signedIn() &&
+          get(/databases/$(database)/documents/umpires/$(uid)).data.user_uid == request.auth.uid;
+      }
+    }
+
+    // ----- TOURNAMENTS -----
+    match /tournaments/{tournamentId} {
+      function isTournamentOrganizer() {
+        return signedIn() && (
+          resource.data.organizer_uid == request.auth.uid ||
+          (resource.data.owner_id == request.auth.uid) ||
+          ('admin_uid' in resource.data && resource.data.admin_uid == request.auth.uid)
+        );
+      }
+
+      function isTournamentAdmin() {
+        return signedIn() && (
+          isTournamentOrganizer() ||
+          ('admin_uids' in resource.data && request.auth.uid in resource.data.admin_uids)
+        );
+      }
+
+      function isTournamentParticipant() {
+        return signedIn() && (
+          isTournamentAdmin() ||
+          ('participant_uids' in resource.data && request.auth.uid in resource.data.participant_uids)
+        );
+      }
+
+      function getParentTournament() {
+        return get(/databases/$(database)/documents/tournaments/$(tournamentId)).data;
+      }
+
+      function isParentTournamentOrganizer() {
+        return signedIn() && exists(/databases/$(database)/documents/tournaments/$(tournamentId)) && (
+          getParentTournament().organizer_uid == request.auth.uid ||
+          getParentTournament().owner_id == request.auth.uid ||
+          ('admin_uid' in getParentTournament() && getParentTournament().admin_uid == request.auth.uid)
+        );
+      }
+
+      function isParentTournamentAdmin() {
+        return signedIn() && exists(/databases/$(database)/documents/tournaments/$(tournamentId)) && (
+          isParentTournamentOrganizer() ||
+          ('admin_uids' in getParentTournament() && request.auth.uid in getParentTournament().admin_uids)
+        );
+      }
+
+      // Read for public tournaments or participants
+      allow read: if signedIn() && (
+        !('visibility' in resource.data) ||
+        resource.data.visibility == 'public' ||
+        isTournamentParticipant()
+      );
+
+      // Create by any signed-in user with organizer_uid == auth.uid
+      allow create: if signedIn() && (
+        request.resource.data.organizer_uid == request.auth.uid ||
+        request.resource.data.owner_id == request.auth.uid ||
+        request.resource.data.admin_uid == request.auth.uid
+      );
+
+      // Update by organizer or admin; organizer_uid and admin_uids only changeable by organizer
+      allow update: if signedIn() && (
+        isTournamentOrganizer() ||
+        (
+          isTournamentAdmin() &&
+          request.resource.data.organizer_uid == resource.data.organizer_uid &&
+          request.resource.data.admin_uids == resource.data.admin_uids
+        )
+      );
+
+      // Delete only in draft by organizer
+      allow delete: if signedIn() && isTournamentOrganizer() && resource.data.status == 'draft';
+
+      // Teams subcollection
+      match /teams/{teamId} {
+        allow read: if signedIn();
+        allow create, delete: if isParentTournamentAdmin() &&
+          getParentTournament().status in ['draft', 'registration'];
+        // Team admin confirmation
+        allow create, update: if signedIn() &&
+          exists(/databases/$(database)/documents/teams/$(teamId)) &&
+          get(/databases/$(database)/documents/teams/$(teamId)).data.admin_uid == request.auth.uid;
+      }
+
+      // Fixtures subcollection
+      match /fixtures/{fixtureId} {
+        allow read: if signedIn();
+
+        // Organizer/admins create and delete while tournament not completed
+        allow create, delete: if isParentTournamentAdmin() &&
+          getParentTournament().status != 'completed';
+
+        function isLinkedMatchScorer() {
+          return signedIn() && (
+            (
+              resource != null &&
+              'match_id' in resource.data &&
+              resource.data.match_id != null &&
+              exists(/databases/$(database)/documents/matches/$(resource.data.match_id)) &&
+              get(/databases/$(database)/documents/matches/$(resource.data.match_id)).data.scorer_uid == request.auth.uid
+            ) ||
+            (
+              resource != null &&
+              'match_id' in resource.data &&
+              resource.data.match_id != null &&
+              existsAfter(/databases/$(database)/documents/matches/$(resource.data.match_id)) &&
+              getAfter(/databases/$(database)/documents/matches/$(resource.data.match_id)).data.scorer_uid == request.auth.uid
+            )
+          );
+        }
+
+        function isOnlyResultOrLinkUpdate() {
+          return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'result_summary']) ||
+                 request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'match_id']);
+        }
+
+        // Update:
+        // 1. Organizer can edit anything (even after completed)
+        // 2. Admins can edit if fixture not completed and tournament not completed
+        // 3. Scorer of linked match can update ONLY result snapshot and status when completing match
+        allow update: if signedIn() && (
+          isParentTournamentOrganizer() ||
+          (
+            isParentTournamentAdmin() &&
+            resource.data.status != 'completed' &&
+            getParentTournament().status != 'completed'
+          ) ||
+          (
+            isLinkedMatchScorer() &&
+            isOnlyResultOrLinkUpdate() &&
+            resource.data.status != 'completed'
+          )
+        );
+      }
+
+      // Standings subcollection (read-only for clients, computed client-side)
+      match /standings/{teamId} {
+        allow read: if signedIn();
+        allow write: if false;
+      }
+    }
+
+    match /payout_ledger/{ownerUid}/weeks/{weekStartIso} {
+      allow read: if signedIn() && (request.auth.uid == ownerUid || isAdmin());
+      allow write: if false;
+    }
+
+    match /razorpay_events/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Matches collection
+    match /matches/{matchId} {
+      // Direct get: any authenticated user (covers direct link, QR, code, hub)
+      allow get: if isAuthenticated();
+      // List queries: live matches (for live ticker/scores) or user's participant matches
+      allow list: if isAuthenticated() && (
+        resource.data.status == 'live' ||
+        resource.data.owner_uid == request.auth.uid ||
+        resource.data.scorer_uid == request.auth.uid ||
+        ('participant_uids' in resource.data && request.auth.uid in resource.data.participant_uids)
+      );
+      // Create only with owner_uid == auth.uid
+      allow create: if isAuthenticated() && request.resource.data.owner_uid == request.auth.uid;
+      function isAllowedScorer(newScorer) {
+        return newScorer == resource.data.owner_uid ||
+          ('participant_uids' in resource.data && newScorer in resource.data.participant_uids) ||
+          ('squads' in resource.data && (
+            ('teamA' in resource.data.squads && newScorer in resource.data.squads.teamA) ||
+            ('teamB' in resource.data.squads && newScorer in resource.data.squads.teamB)
+          ));
+      }
+
+      function isValidScorerTransfer() {
+        return resource.data.owner_uid == request.auth.uid &&
+          resource.data.status == 'live' &&
+          request.resource.data.owner_uid == resource.data.owner_uid &&
+          isAllowedScorer(request.resource.data.scorer_uid);
+      }
+
+      function isScorerMatchProgressUpdate() {
+        return resource.data.scorer_uid == request.auth.uid &&
+          request.resource.data.scorer_uid == resource.data.scorer_uid &&
+          request.resource.data.owner_uid == resource.data.owner_uid;
+      }
+
+      function isOwnerPreLiveUpdate() {
+        return resource.data.owner_uid == request.auth.uid &&
+          resource.data.status != 'live' &&
+          request.resource.data.owner_uid == resource.data.owner_uid;
+      }
+
+      function isTournamentAdminMatchUpdate() {
+        return 'tournament_admin_uid' in resource.data &&
+          resource.data.tournament_admin_uid == request.auth.uid &&
+          request.resource.data.tournament_admin_uid == resource.data.tournament_admin_uid &&
+          request.resource.data.owner_uid == resource.data.owner_uid;
+      }
+
+      // Update only by current scorer for match progress, by owner, or by tournament admin
+      allow update: if isAuthenticated() && (
+        isValidScorerTransfer() ||
+        isScorerMatchProgressUpdate() ||
+        isOwnerPreLiveUpdate() ||
+        isTournamentAdminMatchUpdate()
+      );
+      // No deletes once match is live; only owner can delete
+      allow delete: if isAuthenticated() && resource.data.owner_uid == request.auth.uid && resource.data.status != 'live';
+
+      function isScorer() {
+        return isAuthenticated() && (
+          (exists(/databases/$(database)/documents/matches/$(matchId)) &&
+           get(/databases/$(database)/documents/matches/$(matchId)).data.scorer_uid == request.auth.uid) ||
+          (existsAfter(/databases/$(database)/documents/matches/$(matchId)) &&
+           getAfter(/databases/$(database)/documents/matches/$(matchId)).data.scorer_uid == request.auth.uid)
+        );
+      }
+
+      function isOwnerOrScorer() {
+        return isAuthenticated() && (
+          (exists(/databases/$(database)/documents/matches/$(matchId)) && (
+            get(/databases/$(database)/documents/matches/$(matchId)).data.scorer_uid == request.auth.uid ||
+            get(/databases/$(database)/documents/matches/$(matchId)).data.owner_uid == request.auth.uid
+          )) ||
+          (existsAfter(/databases/$(database)/documents/matches/$(matchId)) && (
+            getAfter(/databases/$(database)/documents/matches/$(matchId)).data.scorer_uid == request.auth.uid ||
+            getAfter(/databases/$(database)/documents/matches/$(matchId)).data.owner_uid == request.auth.uid
+          ))
+        );
+      }
+
+      // Innings subcollection
+      match /innings/{inningsNo} {
+        allow read: if isAuthenticated();
+        allow write: if isScorer();
+
+        // Balls subcollection under innings (only the current scorer writes balls)
+        match /balls/{ballId} {
+          allow read: if isAuthenticated();
+          allow write: if isScorer();
+        }
+      }
+
+      // Balls subcollection directly under match (only the current scorer writes balls)
+      match /balls/{ballId} {
+        allow read: if isAuthenticated();
+        allow write: if isScorer();
+      }
+
+      // Summary subcollections (written only by the current scorer)
+      match /current_summary/{docId} {
+        allow read: if isAuthenticated();
+        allow write: if isScorer();
+      }
+
+      match /summary/{docId} {
+        allow read: if isAuthenticated();
+        allow write: if isScorer();
+      }
+
+      // Player stats subcollection (written by the scorer in completion batch)
+      match /player_stats/{playerId} {
+        allow read: if isAuthenticated();
+        allow write: if isScorer();
+      }
+
+      // Players snapshots subcollection
+      match /players/{playerId} {
+        allow read: if isAuthenticated();
+        allow write: if isOwnerOrScorer();
+      }
+    }
+
+    // Career stats summary for players (aggregated across completed matches)
+    match /players_stats_summary/{userId} {
+      allow read: if isAuthenticated();
+      // Scorer increments/updates stats at match completion
+      allow write: if isAuthenticated();
+    }
+
+    // Guest player to user account links (immutable history)
+    match /guest_links/{guestId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated();
+      allow delete: if false;
+    }
+  }
+}
+

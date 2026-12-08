@@ -1,0 +1,33 @@
+{
+  "firestore": {
+    "rules": "firebase/firestore.rules",
+    "indexes": "firebase/firestore.indexes.json"
+  },
+  "emulators": {
+    "firestore": {
+      "port": 8085
+    },
+    "ui": {
+      "enabled": false
+    }
+  },
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "crickscore-dev",
+          "appId": "1:48196420287:android:5aa01e08a2652e534b3c0a",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "crickscore-dev",
+          "configurations": {
+            "android": "1:48196420287:android:5aa01e08a2652e534b3c0a"
+          }
+        }
+      }
+    }
+  }
+}

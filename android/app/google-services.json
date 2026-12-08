@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "48196420287",
+    "project_id": "crickscore-dev",
+    "storage_bucket": "crickscore-dev.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:48196420287:android:5aa01e08a2652e534b3c0a",
+        "android_client_info": {
+          "package_name": "com.cricscore.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "48196420287-nf6eknr87pe7rbq33u7ao5nlubf1034v.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.cricscore.app",
+            "certificate_hash": "022a39202af2216993a66c83fa14157bac031b7c"
+          }
+        },
+        {
+          "client_id": "48196420287-kraelq1ragahqhlg95058af9aj5ud14j.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCveQv5pVK8rBKwHbQYD0kcwriswMtpV4c"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "48196420287-kraelq1ragahqhlg95058af9aj5ud14j.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
